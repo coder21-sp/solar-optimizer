@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+*.egg-info/
+dist/
+build/
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+data/*.db
+
+# Environment
+.env
+.env.local
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Frontend
+node_modules/
+frontend/dist/
+frontend/build/
+.DS_Store
+
+# Logs
+*.log
+logs/
+
+# ML Models
+*.pkl
+*.h5
+*.pth
+ml_models/saved_models/
+
+# OS
+Thumbs.db
+.DS_Store
