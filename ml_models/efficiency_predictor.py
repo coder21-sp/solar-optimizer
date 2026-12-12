@@ -44,12 +44,10 @@ class EfficiencyPredictor:
         self.scaler.fit(X_train)
         X_train_scaled = self.scaler.transform(X_train)
         
-        self.model = GradientBoostingRegressor(
-            n_estimators=100,
-            learning_rate=0.1,
-            max_depth=5,
-            random_state=42
-        )
+        # Use RandomForestRegressor for demo model (robust, fast to train)
+        from sklearn.ensemble import RandomForestRegressor
+        self.model = RandomForestRegressor(n_estimators=100, random_state=42)
+        self.model_type = 'random_forest'
         self.model.fit(X_train_scaled, y_train)
         self.is_trained = True
     
@@ -210,10 +208,10 @@ class EfficiencyPredictor:
         self.scaler.fit(X_train)
         X_train_scaled = self.scaler.transform(X_train)
         
-        self.model = GradientBoostingRegressor(
-            n_estimators=100,
-            learning_rate=0.1,
-            max_depth=5,
+        # Use RandomForest for demo model to match preferred model choice
+        self.model = RandomForestRegressor(
+            n_estimators=200,
+            max_depth=10,
             random_state=42
         )
         self.model.fit(X_train_scaled, y_train)

@@ -6,7 +6,14 @@ import os
 import sys
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
-from ml_models.efficiency_predictor import EfficiencyPredictor
+try:
+    from ml_models.efficiency_predictor import EfficiencyPredictor
+    _REAL_PREDICTOR_AVAILABLE = True
+except Exception:
+    # ML dependencies (numpy/scikit-learn) may be missing; fallback to a lightweight predictor
+    EfficiencyPredictor = None
+    _REAL_PREDICTOR_AVAILABLE = False
+
 from sensors.sensor_simulator import SensorSimulator
 from backend.maintenance_engine import MaintenanceEngine
 
@@ -14,9 +21,69 @@ app = Flask(__name__)
 CORS(app)
 
 # Initialize components
-predictor = EfficiencyPredictor()
 simulator = SensorSimulator()
 maintenance_engine = MaintenanceEngine()
+
+# Initialize predictor (use a dummy fallback if ML stack is unavailable)
+if _REAL_PREDICTOR_AVAILABLE:
+    try:
+        predictor = EfficiencyPredictor()
+    except Exception:
+        # If initialization fails for any reason, fall back to dummy predictor
+        _REAL_PREDICTOR_AVAILABLE = False
+
+if not _REAL_PREDICTOR_AVAILABLE:
+    print("⚠️  ML predictor not available. Using lightweight fallback predictor.")
+
+    class DummyPredictor:
+        def predict(self, sunlight_intensity, temperature, dust_level, panel_tilt, humidity):
+            # Simple deterministic estimation (no numpy/scikit-learn required)
+            base_eff = 0.20 * (sunlight_intensity or 0)
+            eff = base_eff
+
+            # Temperature effect
+            if temperature is not None and temperature > 25:
+                temp_loss = (temperature - 25) * 0.005
+                eff *= max(0.0, 1 - temp_loss)
+
+            # Dust effect
+            if dust_level is not None:
+                dust_loss = dust_level * 0.30
+                eff *= max(0.0, 1 - dust_loss)
+
+            # Tilt effect (optimal ~30°)
+            tilt = panel_tilt if panel_tilt is not None else 30
+            tilt_eff = 1 - abs(tilt - 30) * 0.01
+            eff *= max(0.7, tilt_eff)
+
+            # Humidity effect
+            if humidity is not None:
+                humidity_loss = humidity * 0.05
+                eff *= max(0.0, 1 - humidity_loss)
+
+            # Expected output assuming 1kW panel
+            expected_output = eff * 1000
+
+            ideal_efficiency = 0.20 * (sunlight_intensity or 0)
+            efficiency_loss = ideal_efficiency - eff
+
+            return {
+                'efficiency': round(eff, 4),
+                'efficiency_percentage': round(eff * 100, 2),
+                'expected_output': round(expected_output, 2),
+                'efficiency_loss': round(efficiency_loss, 4),
+                'efficiency_loss_percentage': round(efficiency_loss * 100, 2),
+                'loss_factors': [],
+            'conditions': {
+                    'sunlight_intensity': sunlight_intensity,
+                    'temperature': temperature,
+                    'dust_level': dust_level,
+                    'panel_tilt': panel_tilt,
+                    'humidity': humidity
+                }
+            }
+
+    predictor = DummyPredictor()
 
 # Database setup
 DB_PATH = os.path.join(os.path.dirname(__file__), '..', 'data', 'solar_data.db')
@@ -233,6 +300,142 @@ def get_performance_analytics():
     conn.close()
     
     return jsonify({'trends': trends, 'statistics': stats})
+
+
+@app.route('/api/model/info', methods=['GET'])
+def get_model_info():
+    """Return information about which predictor is active and feature importances if available"""
+    trained_model_path = os.path.join(os.path.dirname(__file__), '..', 'ml_models', 'trained_model.pkl')
+
+    if not _REAL_PREDICTOR_AVAILABLE:
+        return jsonify({'active_model': 'dummy', 'model_type': None, 'feature_importances': None})
+
+    # If a trained model file exists but the running predictor isn't using it,
+    # try to load it so the API reflects the trained model without restarting.
+    active = 'demo'
+    feature_importances = None
+
+    if os.path.exists(trained_model_path):
+        try:
+            # Load trained predictor instance
+            global predictor
+            predictor = EfficiencyPredictor(trained_model_path)
+            active = 'trained'
+        except Exception:
+            # If loading fails, keep demo predictor
+            active = 'demo'
+
+    try:
+        if hasattr(predictor, 'get_feature_importance'):
+            feature_importances = predictor.get_feature_importance()
+    except Exception:
+        feature_importances = None
+
+    model_type = None
+    try:
+        if predictor is not None:
+            model_type = getattr(predictor, 'model_type', None) or getattr(predictor, 'model', None).__class__.__name__
+    except Exception:
+        model_type = None
+
+    return jsonify({'active_model': active, 'model_type': model_type, 'feature_importances': feature_importances})
+
+
+@app.route('/api/train/add_sample', methods=['POST'])
+def add_training_sample():
+    """Add a sensor reading to the training DB (useful to collect labeled samples)."""
+    data = request.json or {}
+    required = ['energy_output', 'sunlight_intensity', 'temperature', 'dust_level', 'panel_tilt', 'humidity']
+    if not all(k in data for k in required):
+        return jsonify({'success': False, 'error': 'Missing required fields', 'required': required}), 400
+
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute('''
+        INSERT INTO sensor_readings (energy_output, sunlight_intensity, temperature, dust_level, panel_tilt, humidity)
+        VALUES (?, ?, ?, ?, ?, ?)
+    ''', (data['energy_output'], data['sunlight_intensity'], data['temperature'], data['dust_level'], data['panel_tilt'], data['humidity']))
+    conn.commit()
+    conn.close()
+
+    return jsonify({'success': True})
+
+
+@app.route('/api/train/retrain', methods=['POST'])
+def retrain_model():
+    """Trigger retraining of the ML model using DB data. Returns training stats.
+    JSON body may include {"model_type": "random_forest"} (optional)
+    """
+    if not _REAL_PREDICTOR_AVAILABLE:
+        return jsonify({'success': False, 'error': 'ML stack not available on server'}), 400
+
+    body = request.json or {}
+    model_type = body.get('model_type', 'random_forest')
+
+    try:
+        # Import trainer class and run training
+        from ml_models.train_model import ModelTrainer
+
+        trainer = ModelTrainer(db_path=DB_PATH)
+        df = trainer.load_data_from_database(min_samples=100)
+        if df.empty:
+            return jsonify({'success': False, 'error': 'No data available for training'}), 400
+
+        X, y = trainer.prepare_data(df)
+        results = trainer.train(X, y, model_type=model_type)
+        # Save model
+        trainer.save_model(os.path.join(os.path.dirname(__file__), '..', 'ml_models', 'trained_model.pkl'))
+
+        # Reload predictor
+        global predictor
+        predictor = EfficiencyPredictor(os.path.join(os.path.dirname(__file__), '..', 'ml_models', 'trained_model.pkl'))
+
+        return jsonify({'success': True, 'results': results})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/model/set_dummy', methods=['POST'])
+def set_dummy_model():
+    """Force the backend to use the dummy predictor (no ML)."""
+    global predictor
+    class DummyPredictorLocal:
+        def predict(self, sunlight_intensity, temperature, dust_level, panel_tilt, humidity):
+            base_eff = 0.20 * (sunlight_intensity or 0)
+            eff = base_eff
+            if temperature is not None and temperature > 25:
+                temp_loss = (temperature - 25) * 0.005
+                eff *= max(0.0, 1 - temp_loss)
+            if dust_level is not None:
+                dust_loss = dust_level * 0.30
+                eff *= max(0.0, 1 - dust_loss)
+            tilt = panel_tilt if panel_tilt is not None else 30
+            tilt_eff = 1 - abs(tilt - 30) * 0.01
+            eff *= max(0.7, tilt_eff)
+            if humidity is not None:
+                humidity_loss = humidity * 0.05
+                eff *= max(0.0, 1 - humidity_loss)
+            expected_output = eff * 1000
+            ideal_efficiency = 0.20 * (sunlight_intensity or 0)
+            efficiency_loss = ideal_efficiency - eff
+            return {
+                'efficiency': round(eff, 4),
+                'efficiency_percentage': round(eff * 100, 2),
+                'expected_output': round(expected_output, 2),
+                'efficiency_loss': round(efficiency_loss, 4),
+                'efficiency_loss_percentage': round(efficiency_loss * 100, 2),
+                'loss_factors': [],
+                'conditions': {
+                    'sunlight_intensity': sunlight_intensity,
+                    'temperature': temperature,
+                    'dust_level': dust_level,
+                    'panel_tilt': panel_tilt,
+                    'humidity': humidity
+                }
+            }
+
+    predictor = DummyPredictorLocal()
+    return jsonify({'success': True, 'active_model': 'dummy'})
 
 if __name__ == '__main__':
     init_db()
